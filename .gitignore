@@ -1,0 +1,9 @@
+# build
+/bot
+*.exe
+
+# local config (contains API key)
+config.json
+
+# OS
+.DS_Store
