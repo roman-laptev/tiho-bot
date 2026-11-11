@@ -17,23 +17,20 @@ const (
 	authWait  = 10 * time.Second
 )
 
-// WsClient — WebSocket-клиент к серверу мессенджера.
-// Один сокет, аутентификация по токену, pong на ping.
-// Запись сериализована writeMu (gorilla/websocket не терпит
-// конкурентных WriteMessage).
 type WsClient struct {
 	url   string
 	token string
 
-	mu        sync.Mutex // защита полей ниже
-	writeMu   sync.Mutex // сериализация записи в сокет
+	mu        sync.Mutex
+	writeMu   sync.Mutex
 	conn      *websocket.Conn
 	clientID  string
 	connected bool
 	closed    bool
 
-	onMsg       func(map[string]any)
-	onConnected func()
+	onMsg          func(map[string]any)
+	onConnected    func()
+	onDisconnectFn func()
 }
 
 func NewWsClient(url, token string) *WsClient {
@@ -52,6 +49,12 @@ func (c *WsClient) SetOnConnected(fn func()) {
 	c.onConnected = fn
 }
 
+func (c *WsClient) SetOnDisconnected(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onDisconnectFn = fn
+}
+
 func (c *WsClient) ClientID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -64,7 +67,6 @@ func (c *WsClient) IsConnected() bool {
 	return c.connected && !c.closed
 }
 
-// Connect подключается и шлёт auth, ждёт auth_ok.
 func (c *WsClient) Connect() error {
 	conn, _, err := websocket.DefaultDialer.Dial(c.url, nil)
 	if err != nil {
@@ -80,7 +82,6 @@ func (c *WsClient) Connect() error {
 	c.conn = conn
 	c.mu.Unlock()
 
-	// auth
 	if err := c.writeJSON(map[string]any{
 		"type":          "auth",
 		"proto_version": 1,
@@ -90,7 +91,6 @@ func (c *WsClient) Connect() error {
 		return fmt.Errorf("send auth: %w", err)
 	}
 
-	// ждём auth_ok
 	_ = conn.SetReadDeadline(time.Now().Add(authWait))
 	_, data, err := conn.ReadMessage()
 	if err != nil {
@@ -150,13 +150,11 @@ func (c *WsClient) readLoop(conn *websocket.Conn) {
 		t, _ := frame["type"].(string)
 		switch t {
 		case "ping":
-			// Отвечаем pong (сервер ждёт pong на ping).
 			_ = c.writeJSON(map[string]any{
 				"type": "pong",
 				"ts":   time.Now().UnixMilli(),
 			})
 		case "pong":
-			// keep-alive
 		case "msg":
 			c.mu.Lock()
 			fn := c.onMsg
@@ -171,8 +169,12 @@ func (c *WsClient) readLoop(conn *websocket.Conn) {
 func (c *WsClient) onDisconnected() {
 	c.mu.Lock()
 	c.connected = false
+	fn := c.onDisconnectFn
 	c.mu.Unlock()
 	log.Printf("disconnected")
+	if fn != nil {
+		fn()
+	}
 }
 
 func (c *WsClient) writeJSON(v any) error {
@@ -195,7 +197,6 @@ func (c *WsClient) writeJSON(v any) error {
 	return conn.WriteMessage(websocket.TextMessage, b)
 }
 
-// SendMsg отправляет msg в чат.
 func (c *WsClient) SendMsg(chatID, clientMsgID, payload string) error {
 	return c.writeJSON(map[string]any{
 		"type":          "msg",
@@ -207,7 +208,6 @@ func (c *WsClient) SendMsg(chatID, clientMsgID, payload string) error {
 	})
 }
 
-// SendAck отправляет ack.
 func (c *WsClient) SendAck(chatID string, seq int64) error {
 	return c.writeJSON(map[string]any{
 		"type":    "ack",
@@ -216,7 +216,6 @@ func (c *WsClient) SendAck(chatID string, seq int64) error {
 	})
 }
 
-// SendRead отправляет read.
 func (c *WsClient) SendRead(chatID string, upTo int64) error {
 	return c.writeJSON(map[string]any{
 		"type":    "read",

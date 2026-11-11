@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// History — история диалога по chatID (в памяти).
 type History struct {
 	mu     sync.Mutex
 	byChat map[string][]ChatMessage
@@ -30,8 +29,6 @@ func NewHistory(max int, system string) *History {
 	}
 }
 
-// AppendAndBuild добавляет user-сообщение, возвращает срез для API
-// (system + история + текущий user, обрезанный до max).
 func (h *History) AppendAndBuild(chatID, userMsg string) []ChatMessage {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -51,7 +48,6 @@ func (h *History) AppendAndBuild(chatID, userMsg string) []ChatMessage {
 	return out
 }
 
-// AppendAssistant добавляет ответ ассистента в историю.
 func (h *History) AppendAssistant(chatID, text string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -63,7 +59,6 @@ func (h *History) AppendAssistant(chatID, text string) {
 	h.byChat[chatID] = hist
 }
 
-// Reset очищает историю чата.
 func (h *History) Reset(chatID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -89,17 +84,42 @@ func main() {
 	ws.SetOnMsg(func(frame map[string]any) {
 		handleMsg(ws, ds, hist, cfg, frame)
 	})
+	ws.SetOnDisconnected(func() {
+		go reconnectLoop(ws)
+	})
 
 	if err := ws.Connect(); err != nil {
 		log.Fatalf("connect: %v", err)
 	}
 
-	// Ждём Ctrl+C.
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	log.Println("shutting down...")
 	ws.Close()
+}
+
+func reconnectLoop(ws *WsClient) {
+	attempt := 0
+	for {
+		attempt++
+		sec := 1 << (attempt - 1)
+		if sec > 32 {
+			sec = 32
+		}
+		delay := time.Duration(sec) * time.Second
+		log.Printf("reconnect in %v (attempt %d)", delay, attempt)
+		time.Sleep(delay)
+		if ws.IsConnected() {
+			return
+		}
+		if err := ws.Connect(); err != nil {
+			log.Printf("reconnect failed: %v", err)
+			continue
+		}
+		log.Printf("reconnected")
+		return
+	}
 }
 
 func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, frame map[string]any) {
@@ -113,21 +133,16 @@ func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, fra
 		return
 	}
 
-	// ack на входящее (как клиент).
 	_ = ws.SendAck(chatID, seq)
 
 	log.Printf("msg chat=%s from=%s seq=%d payload=%q", chatID, from, seq, truncate(payload, 80))
 
-	// /reset — очистка контекста.
 	if strings.TrimSpace(payload) == "/reset" {
-		log.Printf("RESET chat=%s", chatID)
 		hist.Reset(chatID)
 		_ = ws.SendMsg(chatID, uuid.NewString(), "Контекст очищен. Начнём сначала.")
-		log.Printf("RESET reply sent")
 		return
 	}
 
-	// Веб-поиск (если включён) — результаты добавляем в контекст.
 	var searchContext string
 	if cfg.WebSearchEnabled {
 		ctxSearch, cancelSearch := context.WithTimeout(context.Background(), time.Duration(cfg.RequestTimeoutSec)*time.Second)
@@ -135,7 +150,6 @@ func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, fra
 		cancelSearch()
 		if err != nil {
 			log.Printf("search error: %v", err)
-			// Не фатально: отвечаем без поиска.
 		} else if len(results) > 0 {
 			var b strings.Builder
 			b.WriteString("Результаты веб-поиска (используй для ответа):\n")
@@ -146,13 +160,11 @@ func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, fra
 		}
 	}
 
-	// Собираем messages для DeepSeek.
 	messages := hist.AppendAndBuild(chatID, payload)
 	if searchContext != "" {
-		// Вставляем результаты поиска как system-сообщение после основного system prompt.
 		withSearch := make([]ChatMessage, 0, len(messages)+1)
 		if len(messages) > 0 && messages[0].Role == "system" {
-			withSearch = append(withSearch, messages[0]) // основной system prompt
+			withSearch = append(withSearch, messages[0])
 			withSearch = append(withSearch, ChatMessage{Role: "system", Content: searchContext})
 			withSearch = append(withSearch, messages[1:]...)
 		} else {
