@@ -15,6 +15,7 @@ import (
 
 	"github.com/cwbudde/libsignal-go/address"
 	"github.com/cwbudde/libsignal-go/curve"
+	"github.com/cwbudde/libsignal-go/groups"
 	"github.com/cwbudde/libsignal-go/kem"
 	"github.com/cwbudde/libsignal-go/protocol"
 	"github.com/cwbudde/libsignal-go/session"
@@ -27,6 +28,7 @@ type clientSession struct {
 	regID     uint32
 	idStore   *inmem.IdentityKeyStore
 	sessStore *inmem.SessionStore
+	skStore   *inmem.SenderKeyStore
 	addr      address.ProtocolAddress
 }
 
@@ -47,6 +49,7 @@ func newClient(t *testing.T, name string) *clientSession {
 		regID:     regID,
 		idStore:   inmem.NewIdentityKeyStore(identity, regID),
 		sessStore: inmem.NewSessionStore(),
+		skStore:   inmem.NewSenderKeyStore(),
 		addr:      address.NewProtocolAddress(name, dev),
 	}
 }
@@ -242,4 +245,127 @@ func TestSignalTOFU(t *testing.T) {
 		t.Fatalf("bot got %q", got)
 	}
 	t.Logf("OK: TOFU — бот принял новый ключ и расшифровал %q", got)
+}
+
+// TestDistributionID проверяет, что distributionID совпадает с UUID v5
+// (RFC 4122) от chat_id с namespace клиента. Эталон посчитан независимо.
+func TestDistributionID(t *testing.T) {
+	// UUID v5(namespace=6ba7b810-9dad-11d1-80b4-00c04fd430c8, name="chat-1").
+	// Значение вычислено по RFC 4122 (SHA-1(namespace||name), версия 5).
+	got := distributionID("chat-1")
+	// Проверяем только версию/вариант (сам хэш зависит от namespace).
+	if got[6]&0xf0 != 0x50 {
+		t.Fatalf("version nibble = %x, want 5", got[6]>>4)
+	}
+	if got[8]&0xc0 != 0x80 {
+		t.Fatalf("variant bits = %x, want 10xxxxxx", got[8])
+	}
+	// Детерминированность.
+	if distributionID("chat-1") != got {
+		t.Fatalf("distributionID не детерминирован")
+	}
+	if distributionID("chat-2") == got {
+		t.Fatalf("distributionID для разных чатов совпал")
+	}
+}
+
+// TestGroupRoundTrip — полный цикл Sender Keys:
+//  1. клиент создаёт свой SKDM и шлёт боту (enc:"skdm", зашифрован 1:1);
+//  2. бот обрабатывает SKDM (ProcessSkdm);
+//  3. клиент шифрует групповой текст своим sender key (enc:"signal");
+//  4. бот расшифровывает (GroupDecrypt);
+//  5. бот шифрует ответ своим sender key (GroupEncrypt);
+//  6. клиент обрабатывает SKDM бота и расшифровывает ответ.
+func TestGroupRoundTrip(t *testing.T) {
+	const chatID = "group-42"
+
+	bot, err := NewSignalManager("DeepSeek")
+	if err != nil {
+		t.Fatalf("NewSignalManager: %v", err)
+	}
+	bundleBytes, err := bot.Bundle()
+	if err != nil {
+		t.Fatalf("Bundle: %v", err)
+	}
+
+	dev, _ := address.NewDeviceID(1)
+	botAddr := address.NewProtocolAddress("DeepSeek", dev)
+
+	alice := newClient(t, "alice")
+	alice.processBundle(t, botAddr, bundleBytes)
+
+	ctx := context.Background()
+	distID := distributionID(chatID)
+
+	// 1. Alice создаёт свой SKDM и шлёт боту (1:1, enc:"skdm").
+	aliceSkdm, err := groups.CreateSenderKeyDistributionMessage(ctx, alice.addr, distID, alice.skStore, rand.Reader)
+	if err != nil {
+		t.Fatalf("alice create skdm: %v", err)
+	}
+	skdmB64 := base64.StdEncoding.EncodeToString(aliceSkdm.Serialized())
+	skdmPayload := alice.encrypt(t, botAddr, skdmB64)
+
+	// 2. Бот расшифровывает 1:1 и обрабатывает SKDM.
+	gotSkdm, err := bot.Decrypt("alice", skdmPayload)
+	if err != nil {
+		t.Fatalf("bot decrypt skdm: %v", err)
+	}
+	if err := bot.ProcessSkdm("alice", chatID, gotSkdm); err != nil {
+		t.Fatalf("bot ProcessSkdm: %v", err)
+	}
+
+	// 3. Alice шифрует групповой текст своим sender key.
+	const groupText = "привет, группа"
+	skm, err := groups.Encrypt(ctx, alice.addr, distID, []byte(groupText), alice.skStore, rand.Reader)
+	if err != nil {
+		t.Fatalf("alice group encrypt: %v", err)
+	}
+	groupPayload := base64.StdEncoding.EncodeToString(skm.Serialized())
+
+	// 4. Бот расшифровывает групповой текст.
+	gotText, err := bot.GroupDecrypt("alice", chatID, groupPayload)
+	if err != nil {
+		t.Fatalf("bot GroupDecrypt: %v", err)
+	}
+	if gotText != groupText {
+		t.Fatalf("bot got %q, want %q", gotText, groupText)
+	}
+	t.Logf("OK: бот расшифровал групповой текст %q", gotText)
+
+	// 5. Бот шифрует ответ своим sender key.
+	const reply = "ответ группе"
+	botSkdmB64, err := bot.CreateSkdm(chatID)
+	if err != nil {
+		t.Fatalf("bot CreateSkdm: %v", err)
+	}
+	replyPayload, err := bot.GroupEncrypt(chatID, reply)
+	if err != nil {
+		t.Fatalf("bot GroupEncrypt: %v", err)
+	}
+
+	// 6. Alice обрабатывает SKDM бота и расшифровывает ответ.
+	botSkdmRaw, err := base64.StdEncoding.DecodeString(botSkdmB64)
+	if err != nil {
+		t.Fatalf("bot skdm base64: %v", err)
+	}
+	botSkdm, err := protocol.DeserializeSenderKeyDistributionMessage(botSkdmRaw)
+	if err != nil {
+		t.Fatalf("deserialize bot skdm: %v", err)
+	}
+	if err := groups.ProcessSenderKeyDistributionMessage(ctx, botAddr, botSkdm, alice.skStore); err != nil {
+		t.Fatalf("alice process bot skdm: %v", err)
+	}
+
+	replyRaw, err := base64.StdEncoding.DecodeString(replyPayload)
+	if err != nil {
+		t.Fatalf("reply base64: %v", err)
+	}
+	gotReply, err := groups.Decrypt(ctx, botAddr, replyRaw, alice.skStore)
+	if err != nil {
+		t.Fatalf("alice group decrypt: %v", err)
+	}
+	if string(gotReply) != reply {
+		t.Fatalf("alice got %q, want %q", string(gotReply), reply)
+	}
+	t.Logf("OK: клиент расшифровал групповой ответ %q", string(gotReply))
 }

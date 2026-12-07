@@ -28,6 +28,11 @@ type WsClient struct {
 	connected bool
 	closed    bool
 
+	// Участники чатов из auth_ok (chat_id -> []members). Нужны боту, чтобы
+	// знать состав группы для рассылки SKDM (кадр msg его не содержит).
+	chatsMu sync.RWMutex
+	chats   map[string][]string
+
 	onMsg          func(map[string]any)
 	onKeyRequest   func(from string)
 	onConnected    func()
@@ -76,6 +81,14 @@ func (c *WsClient) IsConnected() bool {
 	return c.connected && !c.closed
 }
 
+// ChatMembers возвращает участников чата из auth_ok. nil — чат неизвестен.
+// Состав обновляется только при (пере)подключении (auth_ok приходит один раз).
+func (c *WsClient) ChatMembers(chatID string) []string {
+	c.chatsMu.RLock()
+	defer c.chatsMu.RUnlock()
+	return c.chats[chatID]
+}
+
 func (c *WsClient) Connect() error {
 	conn, _, err := websocket.DefaultDialer.Dial(c.url, nil)
 	if err != nil {
@@ -111,6 +124,11 @@ func (c *WsClient) Connect() error {
 		Type     string `json:"type"`
 		ClientID string `json:"client_id"`
 		Reason   string `json:"reason"`
+		// Чаты клиента с участниками (нужны для рассылки SKDM в группах).
+		Chats []struct {
+			ChatID  string   `json:"chat_id"`
+			Members []string `json:"members"`
+		} `json:"chats"`
 	}
 	if err := json.Unmarshal(data, &env); err != nil {
 		_ = conn.Close()
@@ -131,7 +149,18 @@ func (c *WsClient) Connect() error {
 	onConn := c.onConnected
 	c.mu.Unlock()
 
-	log.Printf("connected as %s", env.ClientID)
+	// Сохраняем состав чатов из auth_ok (chat_id -> members).
+	chats := make(map[string][]string, len(env.Chats))
+	for _, ch := range env.Chats {
+		if ch.ChatID != "" {
+			chats[ch.ChatID] = ch.Members
+		}
+	}
+	c.chatsMu.Lock()
+	c.chats = chats
+	c.chatsMu.Unlock()
+
+	log.Printf("connected as %s (%d chats)", env.ClientID, len(chats))
 
 	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 	go c.readLoop(conn)
@@ -230,6 +259,17 @@ func (c *WsClient) SendMsgEnc(chatID, clientMsgID, enc, payload string) error {
 // SendMsg отправляет сообщение открытым текстом (enc:"none").
 func (c *WsClient) SendMsg(chatID, clientMsgID, payload string) error {
 	return c.SendMsgEnc(chatID, clientMsgID, "none", payload)
+}
+
+// SendKeyRequest просит собеседника переопубликовать pre-key bundle (E2E).
+// Используется, когда бот не может расшифровать входящее (например, после
+// рестарта потерял сессию): клиент сбросит сессию с ботом и переопубликует
+// bundle, а следующее его сообщение установит новую сессию через X3DH.
+func (c *WsClient) SendKeyRequest(to string) error {
+	return c.writeJSON(map[string]any{
+		"type": "key_request",
+		"to":   to,
+	})
 }
 
 func (c *WsClient) SendAck(chatID string, seq int64) error {

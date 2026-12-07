@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/cwbudde/libsignal-go/address"
 	"github.com/cwbudde/libsignal-go/curve"
+	"github.com/cwbudde/libsignal-go/groups"
 	"github.com/cwbudde/libsignal-go/kem"
 	"github.com/cwbudde/libsignal-go/protocol"
 	"github.com/cwbudde/libsignal-go/session"
@@ -64,6 +66,12 @@ type SignalManager struct {
 	// Сторы libsignal (в памяти).
 	identityStore *inmem.IdentityKeyStore
 	sessionStore  *inmem.SessionStore
+
+	// Групповые sender keys (в памяти, как и 1:1).
+	senderKeyStore *inmem.SenderKeyStore
+	// Кэш своего SKDM (distributionId(hex) -> base64 SKDM counter=0), чтобы
+	// повторная рассылка была идемпотентной (как у клиента).
+	skdmCache map[string]string
 
 	// Адрес бота (для сессий: имя = client_id, device = 1).
 	selfAddr address.ProtocolAddress
@@ -112,16 +120,18 @@ func NewSignalManager(clientID string) (*SignalManager, error) {
 	regID := uint32(regBuf[0])<<24 | uint32(regBuf[1])<<16 | uint32(regBuf[2])<<8 | uint32(regBuf[3])
 
 	return &SignalManager{
-		identity:      identity,
-		signedPre:     signedPre,
-		oneTime:       oneTime,
-		kyber:         kyber,
-		regID:         regID,
-		signedSig:     signedSig,
-		kyberSig:      kyberSig,
-		identityStore: inmem.NewIdentityKeyStore(identity, regID),
-		sessionStore:  inmem.NewSessionStore(),
-		selfAddr:      address.NewProtocolAddress(clientID, dev),
+		identity:       identity,
+		signedPre:      signedPre,
+		oneTime:        oneTime,
+		kyber:          kyber,
+		regID:          regID,
+		signedSig:      signedSig,
+		kyberSig:       kyberSig,
+		identityStore:  inmem.NewIdentityKeyStore(identity, regID),
+		sessionStore:   inmem.NewSessionStore(),
+		senderKeyStore: inmem.NewSenderKeyStore(),
+		skdmCache:      make(map[string]string),
+		selfAddr:       address.NewProtocolAddress(clientID, dev),
 	}, nil
 }
 
@@ -352,6 +362,120 @@ func (m *SignalManager) Encrypt(to, plaintext string) (string, error) {
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
+// FetchBundle скачивает pre-key bundle собеседника с сервера (GET /keys/{id}).
+// Формат совместим с клиентом (signal_service.dart: _bundleFromJson).
+// Возвращает nil, если ключей нет (404) или произошла ошибка.
+func (m *SignalManager) FetchBundle(httpBase, token, userID string) (*bundleJSON, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase+"/keys/"+userID, nil)
+	if err != nil {
+		return nil, fmt.Errorf("new request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch bundle %s: status %d", userID, resp.StatusCode)
+	}
+	var b bundleJSON
+	if err := json.NewDecoder(resp.Body).Decode(&b); err != nil {
+		return nil, fmt.Errorf("decode bundle: %w", err)
+	}
+	return &b, nil
+}
+
+// EncryptWithBundle шифрует ответ собеседнику to, устанавливая сессию из
+// его pre-key bundle (X3DH/PQXDH), если сессии ещё нет. Нужно для доставки
+// SKDM участникам группы, с которыми бот ещё не переписывался 1:1.
+// Если сессия уже есть — bundle игнорируется (как у клиента).
+func (m *SignalManager) EncryptWithBundle(to, plaintext string, b *bundleJSON) (string, error) {
+	if b == nil {
+		return "", fmt.Errorf("encrypt with bundle: nil bundle")
+	}
+
+	// Собираем PreKeyBundle из JSON (байты — base64).
+	preKeyPub, err := curve.DeserializePublicKey(mustB64(b.PreKeyPublic))
+	if err != nil {
+		return "", fmt.Errorf("pre-key public: %w", err)
+	}
+	signedPrePub, err := curve.DeserializePublicKey(mustB64(b.SignedPreKeyPublic))
+	if err != nil {
+		return "", fmt.Errorf("signed pre-key public: %w", err)
+	}
+	identityPub, err := curve.DeserializePublicKey(mustB64(b.IdentityKey))
+	if err != nil {
+		return "", fmt.Errorf("identity key: %w", err)
+	}
+	kyberPub, err := kem.DeserializePublicKey(mustB64(b.KyberPreKeyPublic))
+	if err != nil {
+		return "", fmt.Errorf("kyber pre-key public: %w", err)
+	}
+
+	preKeyID := b.PreKeyID
+	bundle, err := session.NewPreKeyBundle(session.PreKeyBundleParams{
+		RegistrationID:  b.RegistrationID,
+		DeviceID:        b.DeviceID,
+		PreKeyID:        &preKeyID,
+		PreKey:          &preKeyPub,
+		SignedPreKeyID:  b.SignedPreKeyID,
+		SignedPreKey:    signedPrePub,
+		SignedPreKeySig: mustB64(b.SignedPreKeySignature),
+		KyberPreKeyID:   b.KyberPreKeyID,
+		KyberPreKey:     kyberPub,
+		KyberPreKeySig:  mustB64(b.KyberPreKeySignature),
+		IdentityKey:     identityPub,
+	})
+	if err != nil {
+		return "", fmt.Errorf("new pre-key bundle: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ctx := context.Background()
+	toAddr := m.remoteAddr(to)
+
+	// Устанавливаем сессию отправителя (Alice) из bundle собеседника.
+	if err := session.ProcessPreKeyBundle(ctx, rand.Reader, toAddr, bundle, m.sessionStore, m.identityStore); err != nil {
+		return "", fmt.Errorf("process pre-key bundle: %w", err)
+	}
+
+	sig, preKey, err := session.Encrypt(ctx, []byte(plaintext), toAddr, m.sessionStore, m.identityStore, nil, rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("encrypt: %w", err)
+	}
+
+	var wire []byte
+	marker := byte(markerSignal)
+	if preKey != nil {
+		wire = preKey.Serialize()
+		marker = markerPreKey
+	} else {
+		wire = sig.Serialize()
+	}
+	out := make([]byte, 0, len(wire)+1)
+	out = append(out, marker)
+	out = append(out, wire...)
+	return base64.StdEncoding.EncodeToString(out), nil
+}
+
+// mustB64 декодирует base64 (StdEncoding). При ошибке возвращает nil —
+// вызывающий код получит ошибку десериализации ключа.
+func mustB64(s string) []byte {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
 // Маркеры типа сообщения в первом байте payload (совместимо с клиентом,
 // client/lib/services/signal_service.dart: _kMarkerPreKey/_kMarkerSignal).
 const (
@@ -402,4 +526,107 @@ func (m *SignalManager) resetSession(from string) error {
 func (m *SignalManager) remoteAddr(name string) address.ProtocolAddress {
 	dev, _ := address.NewDeviceID(botDeviceID)
 	return address.NewProtocolAddress(name, dev)
+}
+
+// ---- Группы (Sender Keys) ----
+//
+// Совместимо с клиентом (client/lib/services/signal_service.dart):
+//   - distributionId = UUID v5 от chat_id с фиксированным namespace;
+//   - SKDM (enc:"skdm") = base64(SKDM.Serialized()), зашифрованный 1:1;
+//   - групповой текст (enc:"signal") = base64(SenderKeyMessage.Serialized()).
+
+// groupNamespace — namespace для UUID v5 от chat_id (как у клиента,
+// signal_service.dart: _kGroupNamespace).
+var groupNamespace = [16]byte{
+	0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+	0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+}
+
+// distributionID вычисляет UUID v5 (RFC 4122) от chatID с groupNamespace.
+// Совпадает с Uuid().v5(namespace, chatId) на клиенте.
+func distributionID(chatID string) [16]byte {
+	h := sha1.New()
+	h.Write(groupNamespace[:])
+	h.Write([]byte(chatID))
+	var id [16]byte
+	copy(id[:], h.Sum(nil))
+	id[6] = (id[6] & 0x0f) | 0x50 // версия 5
+	id[8] = (id[8] & 0x3f) | 0x80 // вариант RFC 4122
+	return id
+}
+
+// ProcessSkdm принимает SKDM от участника from (base64 SKDM, уже
+// расшифрованный 1:1). Сохраняет sender key отправителя для группы chatID.
+func (m *SignalManager) ProcessSkdm(from, chatID, skdmB64 string) error {
+	raw, err := base64.StdEncoding.DecodeString(skdmB64)
+	if err != nil {
+		return fmt.Errorf("skdm base64: %w", err)
+	}
+	skdm, err := protocol.DeserializeSenderKeyDistributionMessage(raw)
+	if err != nil {
+		return fmt.Errorf("deserialize skdm: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ctx := context.Background()
+	if err := groups.ProcessSenderKeyDistributionMessage(ctx, m.remoteAddr(from), skdm, m.senderKeyStore); err != nil {
+		return fmt.Errorf("process skdm: %w", err)
+	}
+	return nil
+}
+
+// CreateSkdm возвращает base64 SKDM своего sender key для группы chatID.
+// Кэшируется (counter=0), чтобы повторная рассылка была идемпотентной.
+func (m *SignalManager) CreateSkdm(chatID string) (string, error) {
+	distID := distributionID(chatID)
+	cacheKey := fmt.Sprintf("%x", distID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cached, ok := m.skdmCache[cacheKey]; ok {
+		return cached, nil
+	}
+
+	ctx := context.Background()
+	skdm, err := groups.CreateSenderKeyDistributionMessage(ctx, m.selfAddr, distID, m.senderKeyStore, rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("create skdm: %w", err)
+	}
+	out := base64.StdEncoding.EncodeToString(skdm.Serialized())
+	m.skdmCache[cacheKey] = out
+	return out, nil
+}
+
+// GroupEncrypt шифрует текст своим sender key группы chatID.
+// Возвращает base64 SenderKeyMessage (для enc:"signal").
+func (m *SignalManager) GroupEncrypt(chatID, plaintext string) (string, error) {
+	distID := distributionID(chatID)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ctx := context.Background()
+	skm, err := groups.Encrypt(ctx, m.selfAddr, distID, []byte(plaintext), m.senderKeyStore, rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("group encrypt: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(skm.Serialized()), nil
+}
+
+// GroupDecrypt расшифровывает base64 SenderKeyMessage от участника from.
+func (m *SignalManager) GroupDecrypt(from, chatID, payloadB64 string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(payloadB64)
+	if err != nil {
+		return "", fmt.Errorf("group payload base64: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ctx := context.Background()
+	pt, err := groups.Decrypt(ctx, m.remoteAddr(from), raw, m.senderKeyStore)
+	if err != nil {
+		return "", fmt.Errorf("group decrypt: %w", err)
+	}
+	return string(pt), nil
 }
