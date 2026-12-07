@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+#
+# Copyright 2026 libsignal-go contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Update the compatibility harness to an upstream signalapp/libsignal release.
+# The script intentionally updates only the Rust harness pin, lockfile, and
+# generated compatibility vectors. Go protocol changes are still reviewed in the
+# PR opened by CI when the generated checks fail or the diff is non-trivial.
+
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/.." && pwd)"
+cd "$repo_root"
+
+upstream_repo="${UPSTREAM_REPO:-signalapp/libsignal}"
+requested_tag="${1:-${UPSTREAM_TAG:-}}"
+
+if [ -z "$requested_tag" ]; then
+	if ! command -v gh >/dev/null 2>&1; then
+		echo "gh is required when no upstream tag is supplied" >&2
+		exit 1
+	fi
+	requested_tag="$(gh release view --repo "$upstream_repo" --json tagName --jq .tagName)"
+fi
+
+case "$requested_tag" in
+v[0-9]*.[0-9]*.[0-9]*) ;;
+*)
+	echo "unsupported upstream tag: $requested_tag" >&2
+	exit 1
+	;;
+esac
+
+current_tag="$(
+	sed -nE '/^libsignal-protocol = /s/.*tag = "([^"]+)".*/\1/p' compat/rust-harness/Cargo.toml
+)"
+
+if [ -z "$current_tag" ]; then
+	echo "could not find current compat harness tag" >&2
+	exit 1
+fi
+
+if [ "$current_tag" = "$requested_tag" ]; then
+	echo "compat harness already pinned to $requested_tag"
+	exit 0
+fi
+
+echo "updating compat harness from $current_tag to $requested_tag"
+
+export CURRENT_TAG="$current_tag"
+export UPSTREAM_TAG="$requested_tag"
+
+perl -0pi -e 's/\Q$ENV{CURRENT_TAG}\E/$ENV{UPSTREAM_TAG}/g' \
+	README.md \
+	compat/README.md \
+	compat/coverage_manifest.json \
+	compat/coverage_manifest_test.go \
+	proofreport/report_test.go \
+	accountkeys/accountkeys_test.go \
+	usernames/usernames_test.go \
+	compat/rust-harness/README.md \
+	compat/rust-harness/Cargo.toml \
+	compat/session_interop_test.go \
+	compat/proof_inventory_test.go \
+	compat/poksho_vectors_test.go \
+	compat/zkgroup_crypto_vectors_test.go \
+	compat/zkgroup_credentials_vectors_test.go \
+	compat/zkcredential_vectors_test.go \
+	compat/rust-harness/src/zkcredential_compat.rs \
+	zkcredential/core.go \
+	zkcredential/README.md \
+	zkcredential/CONSTANT_TIME.md \
+	compat/rust-harness/src/zkgroup_credentials_compat.rs \
+	compat/rust-harness/src/zkgroup_crypto_compat.rs \
+	zkgroup/zkcrypto/README.md \
+	zkgroup/zkcrypto/attributes.go \
+	compat/rust-harness/src/poksho_compat.rs \
+	internal/upstream/manifest.json \
+	internal/upstream/manifest_test.go \
+	svr/report_test.go \
+	svrb/report_test.go \
+	messagebackup/report_test.go \
+	.github/workflows/compat.yml \
+	.github/workflows/compat-drift.yml
+
+(
+	cd compat/rust-harness
+	cargo update
+	cargo build --release
+)
+
+harness="compat/rust-harness/target/release/rust-harness"
+for domain in curve kem-decaps hkdf messages fingerprint sessions groups sealedsender username-links poksho zkgroup-crypto zkgroup-credentials zkcredential; do
+	"$harness" gen-vectors "$domain" > "compat/vectors/$domain.json"
+done
+"$harness" gen-vectors mlkem-incremental > internal/mlkem768incr/testdata/libcrux_incremental_mlkem768.json
+"$harness" gen-vectors spqr-chunks > internal/spqr/chunked/testdata/spqr_chunks.json
+
+python3 - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+p = Path("internal/upstream/manifest.json")
+manifest = json.loads(p.read_text())
+for row in manifest["domains"]:
+    if row["name"] in ("poksho", "zkgroup-crypto", "zkgroup-credentials", "zkcredential"):
+        row["checksum_sha256"] = hashlib.sha256(Path(row["checksum_path"]).read_bytes()).hexdigest()
+p.write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+
+go test ./poksho/ ./zkcredential/ ./zkgroup/... ./internal/ristrettolizard/ ./compat/ ./internal/upstream/ ./internal/mlkem768incr/ ./internal/spqr/chunked/ -v
+go test ./proofreport ./accountkeys ./usernames -run 'Report|Parity|Backup|SVR|Username' -v
+COMPAT_HARNESS_BIN="$PWD/$harness" go test ./compat/ -tags=interop -v
+
+echo "compat harness updated to $requested_tag"

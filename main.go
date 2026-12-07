@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -80,9 +81,32 @@ func main() {
 	ds := NewDeepSeekClient(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.Model, cfg.RequestTimeoutSec)
 	hist := NewHistory(cfg.MemoryMessages, cfg.SystemPrompt)
 
+	// E2E: менеджер ключей бота (clientID = "DeepSeek").
+	sig, err := NewSignalManager("DeepSeek")
+	if err != nil {
+		log.Fatalf("signal: %v", err)
+	}
+	httpBase := wsURLToHTTP(cfg.WsURL)
+
 	ws := NewWsClient(cfg.WsURL, cfg.Token)
 	ws.SetOnMsg(func(frame map[string]any) {
-		handleMsg(ws, ds, hist, cfg, frame)
+		handleMsg(ws, ds, sig, hist, cfg, frame)
+	})
+	// После auth_ok публикуем свой pre-key bundle (E2E).
+	ws.SetOnConnected(func() {
+		if err := sig.PublishBundle(httpBase, cfg.Token); err != nil {
+			log.Printf("publish bundle: %v", err)
+		}
+	})
+	// Собеседник просит переопубликовать bundle: сбрасываем сессию с ним
+	// (следующее сообщение установит новую через X3DH) и публикуем заново.
+	ws.SetOnKeyRequest(func(from string) {
+		if err := sig.DeleteSession(from); err != nil {
+			log.Printf("delete session %s: %v", from, err)
+		}
+		if err := sig.PublishBundle(httpBase, cfg.Token); err != nil {
+			log.Printf("republish bundle: %v", err)
+		}
 	})
 	ws.SetOnDisconnected(func() {
 		go reconnectLoop(ws)
@@ -97,6 +121,20 @@ func main() {
 	<-stop
 	log.Println("shutting down...")
 	ws.Close()
+}
+
+// wsURLToHTTP превращает ws(s)://host:port/path в http(s)://host:port
+// (для POST /keys). Путь отбрасывается.
+func wsURLToHTTP(wsURL string) string {
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return wsURL
+	}
+	scheme := "http"
+	if u.Scheme == "wss" {
+		scheme = "https"
+	}
+	return scheme + "://" + u.Host
 }
 
 func reconnectLoop(ws *WsClient) {
@@ -122,10 +160,24 @@ func reconnectLoop(ws *WsClient) {
 	}
 }
 
-func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, frame map[string]any) {
+// msgSender — минимальный интерфейс отправки кадров (реализует *WsClient).
+type msgSender interface {
+	SendAck(chatID string, seq int64) error
+	SendMsg(chatID, clientMsgID, payload string) error
+	SendMsgEnc(chatID, clientMsgID, enc, payload string) error
+}
+
+// llmClient — минимальный интерфейс LLM (реализует *DeepSeekClient).
+type llmClient interface {
+	Complete(ctx context.Context, user string, messages []ChatMessage) (string, error)
+	Search(ctx context.Context, query string, count int) ([]SearchResult, error)
+}
+
+func handleMsg(ws msgSender, ds llmClient, sig *SignalManager, hist *History, cfg *Config, frame map[string]any) {
 	chatID, _ := frame["chat_id"].(string)
 	from, _ := frame["from"].(string)
 	payload, _ := frame["payload"].(string)
+	enc, _ := frame["enc"].(string)
 	seqF, _ := frame["seq"].(float64)
 	seq := int64(seqF)
 
@@ -135,11 +187,50 @@ func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, fra
 
 	_ = ws.SendAck(chatID, seq)
 
-	log.Printf("msg chat=%s from=%s seq=%d payload=%q", chatID, from, seq, truncate(payload, 80))
+	log.Printf("msg chat=%s from=%s seq=%d enc=%q payload=%q", chatID, from, seq, enc, truncate(payload, 80))
+
+	// E2E: расшифровываем входящее сообщение.
+	switch enc {
+	case "signal":
+		plain, err := sig.Decrypt(from, payload)
+		if err != nil {
+			log.Printf("decrypt error from=%s: %v", from, err)
+			// Просим клиента переотправить (запустит X3DH заново).
+			_ = ws.SendMsg(chatID, uuid.NewString(),
+				"Не удалось расшифровать сообщение. Переотправьте, пожалуйста.")
+			return
+		}
+		payload = plain
+	case "skdm":
+		// Групповые sender keys бот пока не поддерживает.
+		log.Printf("skdm from=%s: группы не поддерживаются", from)
+		return
+	case "", "none":
+		// Открытый текст (обратная совместимость).
+	default:
+		log.Printf("unknown enc=%q from=%s, игнорируем", enc, from)
+		return
+	}
+
+	// sendReply отправляет ответ с учётом шифрования (enc:"signal" → Encrypt).
+	sendReply := func(text string) {
+		if enc == "signal" {
+			encPayload, err := sig.Encrypt(from, text)
+			if err != nil {
+				log.Printf("encrypt error to=%s: %v", from, err)
+				// Fallback: открытым текстом, чтобы не терять ответ.
+				_ = ws.SendMsg(chatID, uuid.NewString(), text)
+				return
+			}
+			_ = ws.SendMsgEnc(chatID, uuid.NewString(), "signal", encPayload)
+			return
+		}
+		_ = ws.SendMsg(chatID, uuid.NewString(), text)
+	}
 
 	if strings.TrimSpace(payload) == "/reset" {
 		hist.Reset(chatID)
-		_ = ws.SendMsg(chatID, uuid.NewString(), "Контекст очищен. Начнём сначала.")
+		sendReply("Контекст очищен. Начнём сначала.")
 		return
 	}
 
@@ -180,11 +271,11 @@ func handleMsg(ws *WsClient, ds *DeepSeekClient, hist *History, cfg *Config, fra
 	reply, err := ds.Complete(ctx, from, messages)
 	if err != nil {
 		log.Printf("deepseek error: %v", err)
-		_ = ws.SendMsg(chatID, uuid.NewString(), fmt.Sprintf("Не могу ответить: %v", err))
+		sendReply(fmt.Sprintf("Не могу ответить: %v", err))
 		return
 	}
 
 	hist.AppendAssistant(chatID, reply)
-	_ = ws.SendMsg(chatID, uuid.NewString(), reply)
+	sendReply(reply)
 	log.Printf("reply chat=%s len=%d", chatID, len(reply))
 }

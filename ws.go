@@ -29,6 +29,7 @@ type WsClient struct {
 	closed    bool
 
 	onMsg          func(map[string]any)
+	onKeyRequest   func(from string)
 	onConnected    func()
 	onDisconnectFn func()
 }
@@ -41,6 +42,14 @@ func (c *WsClient) SetOnMsg(fn func(map[string]any)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.onMsg = fn
+}
+
+// SetOnKeyRequest задаёт обработчик кадра key_request (E2E): собеседник
+// просит переопубликовать наш pre-key bundle.
+func (c *WsClient) SetOnKeyRequest(fn func(from string)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onKeyRequest = fn
 }
 
 func (c *WsClient) SetOnConnected(fn func()) {
@@ -162,6 +171,15 @@ func (c *WsClient) readLoop(conn *websocket.Conn) {
 			if fn != nil {
 				go fn(frame)
 			}
+		case "key_request":
+			// Собеседник просит переопубликовать наш pre-key bundle (E2E).
+			from, _ := frame["from"].(string)
+			c.mu.Lock()
+			fn := c.onKeyRequest
+			c.mu.Unlock()
+			if fn != nil && from != "" {
+				go fn(from)
+			}
 		}
 	}
 }
@@ -197,15 +215,21 @@ func (c *WsClient) writeJSON(v any) error {
 	return conn.WriteMessage(websocket.TextMessage, b)
 }
 
-func (c *WsClient) SendMsg(chatID, clientMsgID, payload string) error {
+// SendMsgEnc отправляет сообщение с явным enc ("none", "signal" и т.п.).
+func (c *WsClient) SendMsgEnc(chatID, clientMsgID, enc, payload string) error {
 	return c.writeJSON(map[string]any{
 		"type":          "msg",
 		"chat_id":       chatID,
 		"client_msg_id": clientMsgID,
-		"enc":           "none",
+		"enc":           enc,
 		"payload":       payload,
 		"client_ts":     time.Now().UnixMilli(),
 	})
+}
+
+// SendMsg отправляет сообщение открытым текстом (enc:"none").
+func (c *WsClient) SendMsg(chatID, clientMsgID, payload string) error {
+	return c.SendMsgEnc(chatID, clientMsgID, "none", payload)
 }
 
 func (c *WsClient) SendAck(chatID string, seq int64) error {

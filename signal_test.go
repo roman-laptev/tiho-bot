@@ -13,21 +13,21 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/GoCodeAlone/libsignal-go/address"
-	"github.com/GoCodeAlone/libsignal-go/curve"
-	"github.com/GoCodeAlone/libsignal-go/kem"
-	"github.com/GoCodeAlone/libsignal-go/protocol"
-	"github.com/GoCodeAlone/libsignal-go/session"
-	"github.com/GoCodeAlone/libsignal-go/stores/inmem"
+	"github.com/cwbudde/libsignal-go/address"
+	"github.com/cwbudde/libsignal-go/curve"
+	"github.com/cwbudde/libsignal-go/kem"
+	"github.com/cwbudde/libsignal-go/protocol"
+	"github.com/cwbudde/libsignal-go/session"
+	"github.com/cwbudde/libsignal-go/stores/inmem"
 )
 
 // clientSession — эмуляция Flutter-клиента (Alice) для теста.
 type clientSession struct {
-	identity curve.KeyPair
-	regID    uint32
-	idStore  *inmem.IdentityKeyStore
+	identity  curve.KeyPair
+	regID     uint32
+	idStore   *inmem.IdentityKeyStore
 	sessStore *inmem.SessionStore
-	addr     address.ProtocolAddress
+	addr      address.ProtocolAddress
 }
 
 // newClient создаёт клиента с именем name.
@@ -114,13 +114,19 @@ func (c *clientSession) encrypt(t *testing.T, botAddr address.ProtocolAddress, p
 	if err != nil {
 		t.Fatalf("client encrypt: %v", err)
 	}
+	// Как реальный клиент: маркер типа в первом байте (0x03 PreKey / 0x02 Signal).
 	var wire []byte
+	marker := byte(markerSignal)
 	if preKey != nil {
 		wire = preKey.Serialize()
+		marker = markerPreKey
 	} else {
 		wire = sig.Serialize()
 	}
-	return base64.StdEncoding.EncodeToString(wire)
+	out := make([]byte, 0, len(wire)+1)
+	out = append(out, marker)
+	out = append(out, wire...)
+	return base64.StdEncoding.EncodeToString(out)
 }
 
 // decrypt расшифровывает ответ бота (base64 payload).
@@ -130,6 +136,8 @@ func (c *clientSession) decrypt(t *testing.T, botAddr address.ProtocolAddress, p
 	if err != nil {
 		t.Fatalf("base64: %v", err)
 	}
+	// Снимаем маркер типа (как реальный клиент: raw[0] — маркер).
+	raw = stripMarker(raw)
 	// Ответ бота может быть PreKeySignalMessage (первый) или SignalMessage.
 	if pk, err := protocol.DeserializePreKeySignalMessage(raw); err == nil {
 		// Клиент уже установил сессию, поэтому берём внутренний SignalMessage.

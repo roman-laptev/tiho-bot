@@ -1,0 +1,2 @@
+# Avoid Windows line-endings for files compared literally (test fixtures, compat vectors).
+**/*.json text eol=lf

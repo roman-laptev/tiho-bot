@@ -30,33 +30,32 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GoCodeAlone/libsignal-go/address"
-	"github.com/GoCodeAlone/libsignal-go/curve"
-	"github.com/GoCodeAlone/libsignal-go/kem"
-	"github.com/GoCodeAlone/libsignal-go/protocol"
-	"github.com/GoCodeAlone/libsignal-go/session"
-	"github.com/GoCodeAlone/libsignal-go/stores/inmem"
+	"github.com/cwbudde/libsignal-go/address"
+	"github.com/cwbudde/libsignal-go/curve"
+	"github.com/cwbudde/libsignal-go/kem"
+	"github.com/cwbudde/libsignal-go/protocol"
+	"github.com/cwbudde/libsignal-go/session"
+	"github.com/cwbudde/libsignal-go/stores/inmem"
 )
 
 // Идентификаторы ключей бота (фиксированные: bundle стабилен в рамках жизни
 // процесса, пока ключи не перегенерированы).
 const (
-	botDeviceID       = uint32(1)
-	botSignedPreKeyID = uint32(1)
-	botKyberPreKeyID  = uint32(1)
+	botDeviceID        = uint32(1)
+	botSignedPreKeyID  = uint32(1)
+	botKyberPreKeyID   = uint32(1)
 	botOneTimePreKeyID = uint32(1)
 )
 
-// SignalManager — состояние E2E для бота: свои ключи + сессии с собеседниками.
+// SignalManager хранит ключи бота и сторы libsignal (в памяти).
 type SignalManager struct {
 	mu sync.Mutex
 
-	// Свои долгоживущие ключи.
-	identity   curve.KeyPair
-	signedPre  curve.KeyPair
-	oneTime    curve.KeyPair
-	kyber      kem.KeyPair
-	regID      uint32
+	identity  curve.KeyPair
+	signedPre curve.KeyPair
+	oneTime   curve.KeyPair
+	kyber     kem.KeyPair
+	regID     uint32
 
 	// Подписи (XEdDSA) над signed pre-key и kyber pre-key.
 	signedSig []byte
@@ -204,6 +203,14 @@ func (m *SignalManager) Decrypt(from, payloadB64 string) (string, error) {
 		return "", fmt.Errorf("base64: %w", err)
 	}
 
+	// Клиент кладёт маркер типа в первый байт payload (0x03 — PreKeySignalMessage,
+	// 0x02 — SignalMessage), затем сериализованное сообщение. Снимаем маркер,
+	// иначе Go-порт прочитает его как версию → "legacy ciphertext version: 0".
+	raw = stripMarker(raw)
+	if len(raw) == 0 {
+		return "", fmt.Errorf("empty payload")
+	}
+
 	pt, err := m.decryptOnce(from, raw)
 	if err == nil {
 		return string(pt), nil
@@ -261,10 +268,37 @@ func (m *SignalManager) decryptPreKey(ctx context.Context, fromAddr address.Prot
 		return nil, fmt.Errorf("%w: %s", session.ErrUntrustedIdentity, fromAddr.String())
 	}
 
+	// Диагностика: какие id ключей пришли от клиента и совпадают ли они с
+	// опубликованными ботом. Если нет — клиент использует устаревший bundle.
+	preKeyID := "nil"
+	if id := pk.PreKeyID(); id != nil {
+		preKeyID = fmt.Sprintf("%d", *id)
+	}
+	kyberID := "nil"
+	if id := pk.KyberPreKeyID(); id != nil {
+		kyberID = fmt.Sprintf("%d", *id)
+	}
+	kyberTag := byte(0)
+	if len(kyberCipher) > 0 {
+		kyberTag = kyberCipher[0]
+	}
+	log.Printf("signal: prekey msg from=%s ver=%d preKeyId=%s (bot=%d) signedPreKeyId=%d (bot=%d) kyberPreKeyId=%s (bot=%d) regId=%d kyberLen=%d kyberTag=0x%02x innerPqrLen=%d",
+		fromAddr.String(), pk.MessageVersion(), preKeyID, botOneTimePreKeyID,
+		pk.SignedPreKeyID(), botSignedPreKeyID, kyberID, botKyberPreKeyID,
+		pk.RegistrationID(), len(kyberCipher), kyberTag, len(pk.Message().PQRatchet()))
+
+	// One-time pre-key (DH4) опционален: участвует, только если сообщение
+	// ссылается на него (pk.PreKeyID() != nil). Иначе DH4 не должен входить
+	// в секрет, иначе MAC не сойдётся.
+	var ourOneTime *curve.KeyPair
+	if pk.PreKeyID() != nil {
+		ourOneTime = &m.oneTime
+	}
+
 	state, err := session.InitializeBobSession(session.BobParams{
 		OurIdentity:   m.identity,
 		OurSignedPre:  m.signedPre,
-		OurOneTime:    &m.oneTime,
+		OurOneTime:    ourOneTime,
 		OurKyber:      m.kyber,
 		TheirIdentity: theirIdentity,
 		TheirBaseKey:  pk.BaseKey(),
@@ -274,6 +308,8 @@ func (m *SignalManager) decryptPreKey(ctx context.Context, fromAddr address.Prot
 		return nil, fmt.Errorf("initialize bob session: %w", err)
 	}
 
+	inner := pk.Message()
+
 	if err := m.sessionStore.StoreSession(ctx, fromAddr, session.NewSessionRecord(state)); err != nil {
 		return nil, fmt.Errorf("store session: %w", err)
 	}
@@ -282,7 +318,7 @@ func (m *SignalManager) decryptPreKey(ctx context.Context, fromAddr address.Prot
 		return nil, fmt.Errorf("save identity: %w", err)
 	}
 
-	return session.Decrypt(ctx, pk.Message(), fromAddr, m.sessionStore, rand.Reader)
+	return session.Decrypt(ctx, inner, fromAddr, m.sessionStore, rand.Reader)
 }
 
 // Encrypt шифрует ответ собеседнику to. Возвращает base64 payload.
@@ -301,12 +337,45 @@ func (m *SignalManager) Encrypt(to, plaintext string) (string, error) {
 	}
 
 	var wire []byte
+	marker := byte(markerSignal)
 	if preKey != nil {
 		wire = preKey.Serialize()
+		marker = markerPreKey
 	} else {
 		wire = sig.Serialize()
 	}
-	return base64.StdEncoding.EncodeToString(wire), nil
+	// Добавляем маркер типа в первый байт (как клиент), чтобы Flutter-клиент
+	// мог отличить PreKeySignalMessage от обычного SignalMessage.
+	out := make([]byte, 0, len(wire)+1)
+	out = append(out, marker)
+	out = append(out, wire...)
+	return base64.StdEncoding.EncodeToString(out), nil
+}
+
+// Маркеры типа сообщения в первом байте payload (совместимо с клиентом,
+// client/lib/services/signal_service.dart: _kMarkerPreKey/_kMarkerSignal).
+const (
+	markerPreKey = 0x03 // PreKeySignalMessage
+	markerSignal = 0x02 // SignalMessage
+)
+
+// stripMarker снимает маркер типа из первого байта payload. Если маркер
+// не распознан (например, payload без маркера), возвращает данные как есть.
+func stripMarker(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	if raw[0] == markerPreKey || raw[0] == markerSignal {
+		return raw[1:]
+	}
+	return raw
+}
+
+// DeleteSession сбрасывает сессию с собеседником (по кадру key_request).
+// Следующее входящее сообщение установит новую сессию через X3DH по свежему
+// bundle. Публичная обёртка над resetSession.
+func (m *SignalManager) DeleteSession(from string) error {
+	return m.resetSession(from)
 }
 
 // resetSession сбрасывает сессию и сохранённый identity собеседника (TOFU).
