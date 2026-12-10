@@ -215,6 +215,45 @@ func TestSignalRoundTrip(t *testing.T) {
 	t.Logf("OK: бот расшифровал второе сообщение %q", got2)
 }
 
+// TestEncryptWithBundleWithoutOneTimePreKey — клиенты публикуют bundle БЕЗ
+// одноразового EC pre-key (сервер отдаёт статичный blob, а расход ключа ломал
+// следующий PreKey-кадр). Бот обязан такой bundle принимать: X3DH идёт по
+// signed + kyber.
+func TestEncryptWithBundleWithoutOneTimePreKey(t *testing.T) {
+	bot, err := NewSignalManager("DeepSeek")
+	if err != nil {
+		t.Fatalf("NewSignalManager: %v", err)
+	}
+	// «Клиент»: нужны только его ключи из bundle (identity/signed/kyber).
+	recipient, err := NewSignalManager("carol")
+	if err != nil {
+		t.Fatalf("NewSignalManager(carol): %v", err)
+	}
+	raw, err := recipient.Bundle()
+	if err != nil {
+		t.Fatalf("Bundle: %v", err)
+	}
+	var b bundleJSON
+	if err := json.Unmarshal(raw, &b); err != nil {
+		t.Fatalf("unmarshal bundle: %v", err)
+	}
+	// Именно так выглядит bundle Flutter-клиента: полей preKey* нет вовсе.
+	b.PreKeyID = 0
+	b.PreKeyPublic = ""
+
+	payload, err := bot.EncryptWithBundle("carol", "привет", &b)
+	if err != nil {
+		t.Fatalf("EncryptWithBundle без one-time pre-key: %v", err)
+	}
+	wire, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatalf("base64: %v", err)
+	}
+	if len(wire) == 0 || wire[0] != markerPreKey {
+		t.Fatalf("marker = %v, want 0x03 (PreKeySignalMessage)", wire)
+	}
+}
+
 func TestSignalTOFU(t *testing.T) {
 	bot, err := NewSignalManager("DeepSeek")
 	if err != nil {

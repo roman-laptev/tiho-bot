@@ -400,10 +400,20 @@ func (m *SignalManager) EncryptWithBundle(to, plaintext string, b *bundleJSON) (
 		return "", fmt.Errorf("encrypt with bundle: nil bundle")
 	}
 
-	// Собираем PreKeyBundle из JSON (байты — base64).
-	preKeyPub, err := curve.DeserializePublicKey(mustB64(b.PreKeyPublic))
-	if err != nil {
-		return "", fmt.Errorf("pre-key public: %w", err)
+	// Одноразовый EC pre-key опционален. Клиенты публикуют bundle БЕЗ него:
+	// сервер отдаёт статичный blob, а расход одноразового ключа ломал
+	// следующий PreKey-кадр (SKDM/повтор после key_request). Пустые поля в
+	// JSON означают «ключа нет» — libsignal допускает X3DH по signed+kyber.
+	var preKeyID *uint32
+	var preKeyPub *curve.PublicKey
+	if b.PreKeyID != 0 && b.PreKeyPublic != "" {
+		pk, err := curve.DeserializePublicKey(mustB64(b.PreKeyPublic))
+		if err != nil {
+			return "", fmt.Errorf("pre-key public: %w", err)
+		}
+		id := b.PreKeyID
+		preKeyID = &id
+		preKeyPub = &pk
 	}
 	signedPrePub, err := curve.DeserializePublicKey(mustB64(b.SignedPreKeyPublic))
 	if err != nil {
@@ -418,12 +428,11 @@ func (m *SignalManager) EncryptWithBundle(to, plaintext string, b *bundleJSON) (
 		return "", fmt.Errorf("kyber pre-key public: %w", err)
 	}
 
-	preKeyID := b.PreKeyID
 	bundle, err := session.NewPreKeyBundle(session.PreKeyBundleParams{
 		RegistrationID:  b.RegistrationID,
 		DeviceID:        b.DeviceID,
-		PreKeyID:        &preKeyID,
-		PreKey:          &preKeyPub,
+		PreKeyID:        preKeyID,
+		PreKey:          preKeyPub,
 		SignedPreKeyID:  b.SignedPreKeyID,
 		SignedPreKey:    signedPrePub,
 		SignedPreKeySig: mustB64(b.SignedPreKeySignature),

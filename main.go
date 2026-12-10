@@ -165,6 +165,9 @@ func reconnectLoop(ws *WsClient) {
 type msgSender interface {
 	SendAck(chatID string, seq int64) error
 	SendMsg(chatID, clientMsgID, payload string) error
+	// SendMsgEncTo — адресная доставка кадра (поле `to`): нужна для SKDM,
+	// который зашифрован 1:1 под конкретного получателя.
+	SendMsgEncTo(chatID, clientMsgID, enc, payload, to string) error
 	SendMsgEnc(chatID, clientMsgID, enc, payload string) error
 	// SendKeyRequest просит собеседника переопубликовать pre-key bundle (E2E).
 	SendKeyRequest(to string) error
@@ -647,7 +650,7 @@ func broadcastGroupSkdm(ws msgSender, sig *SignalManager, cfg *Config, chatID st
 				continue
 			}
 		}
-		if err := ws.SendMsgEnc(chatID, uuid.NewString(), "skdm", payload); err != nil {
+		if err := ws.SendMsgEncTo(chatID, uuid.NewString(), "skdm", payload, member); err != nil {
 			log.Printf("skdm send to=%s chat=%s: %v", member, chatID, err)
 			continue
 		}

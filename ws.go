@@ -246,14 +246,26 @@ func (c *WsClient) writeJSON(v any) error {
 
 // SendMsgEnc отправляет сообщение с явным enc ("none", "signal" и т.п.).
 func (c *WsClient) SendMsgEnc(chatID, clientMsgID, enc, payload string) error {
-	return c.writeJSON(map[string]any{
+	return c.SendMsgEncTo(chatID, clientMsgID, enc, payload, "")
+}
+
+// SendMsgEncTo — как SendMsgEnc, но с адресной доставкой (поле `to`):
+// сервер отдаст кадр (и поставит в персональную очередь) только этому
+// участнику. Нужно для SKDM: он зашифрован 1:1 под конкретного получателя,
+// поэтому широковещательная рассылка бессмысленна.
+func (c *WsClient) SendMsgEncTo(chatID, clientMsgID, enc, payload, to string) error {
+	frame := map[string]any{
 		"type":          "msg",
 		"chat_id":       chatID,
 		"client_msg_id": clientMsgID,
 		"enc":           enc,
 		"payload":       payload,
 		"client_ts":     time.Now().UnixMilli(),
-	})
+	}
+	if to != "" {
+		frame["to"] = to
+	}
+	return c.writeJSON(frame)
 }
 
 // SendMsg отправляет сообщение открытым текстом (enc:"none").

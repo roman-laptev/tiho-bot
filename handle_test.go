@@ -37,6 +37,7 @@ type sentMsg struct {
 	chatID  string
 	enc     string
 	payload string
+	to      string
 }
 
 func (f *fakeSender) SendAck(_ string, seq int64) error {
@@ -51,6 +52,11 @@ func (f *fakeSender) SendMsg(chatID, _ /*clientMsgID*/, payload string) error {
 
 func (f *fakeSender) SendMsgEnc(chatID, _ /*clientMsgID*/, enc, payload string) error {
 	f.encMsgs = append(f.encMsgs, sentMsg{chatID: chatID, enc: enc, payload: payload})
+	return nil
+}
+
+func (f *fakeSender) SendMsgEncTo(chatID, _ /*clientMsgID*/, enc, payload, to string) error {
+	f.encMsgs = append(f.encMsgs, sentMsg{chatID: chatID, enc: enc, payload: payload, to: to})
 	return nil
 }
 
