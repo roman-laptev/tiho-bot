@@ -28,6 +28,13 @@
 модель. Бинарник `tiho-bot_1.0.0_linux_amd64` скачается из релиза (или
 возьмётся рядом со скриптом, если лежит там).
 
+Проверить целостность скачанных файлов (по желанию):
+
+    for f in install.sh tiho-bot_1.0.0_linux_amd64 SHA256SUMS; do
+      curl -fLO "https://github.com/roman-laptev/tiho-bot/releases/download/v1.0.0/$f"
+    done
+    sha256sum -c SHA256SUMS
+
 Что делает `install.sh`:
 
 1. создаёт системного пользователя `tiho-bot`;
