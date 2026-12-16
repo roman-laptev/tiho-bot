@@ -3,6 +3,21 @@
 Бот для чата с DeepSeek. Подключается к серверу как клиент `DeepSeek`,
 слушает `msg`, вызывает DeepSeek API, отвечает `msg`.
 
+## Релизы
+
+Последний релиз: [v1.0.0](https://github.com/roman-laptev/tiho-bot/releases/latest)
+— бинарник `tiho-bot_1.0.0_linux_amd64`, `install.sh`, SHA256-суммы.
+
+Установка (Linux amd64; сервер «Тихий» уже должен работать — см.
+[tiho-server](https://github.com/roman-laptev/tiho-server)):
+
+    curl -fLO https://github.com/roman-laptev/tiho-bot/releases/latest/download/install.sh
+    chmod +x install.sh
+    sudo ./install.sh
+
+Скрипт ставит бинарник, создаёт systemd-юнит и конфиг. Подробно —
+[INSTALL.md](INSTALL.md).
+
 ## E2E-шифрование
 
 Бот — равноправный участник E2E (libsignal, PQXDH = X3DH + Kyber1024):

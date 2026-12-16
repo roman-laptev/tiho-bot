@@ -8,3 +8,6 @@ config.json
 
 # OS
 .DS_Store
+
+# release-артефакты (собираются скриптом, в git не коммитим)
+dist/
